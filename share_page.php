@@ -1,42 +1,48 @@
 <?php
-// 初始化会话并设置安全参数
-// 检查是否为HTTPS连接
-$is_https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || $_SERVER['SERVER_PORT'] == 443;
+require_once __DIR__ . '/functions.php';
 
-session_start([
-    'cookie_secure' => $is_https, // 只在HTTPS下启用secure cookie
-    'cookie_httponly' => true,
-    'use_strict_mode' => true
-]);
+// Initialize secure session
+initialize_session();
 
-// Placeholder for admin upload password check - replace with actual check
-$isAdminAuthenticated = false; // Assume not authenticated initially
-$admin_password_correct = '00000000'; // Replace with your desired admin password
-$session_timeout = 1800; // 30分钟
+// Check admin authentication
+$isAdminAuthenticated = is_admin_authenticated();
+$config = include __DIR__ . '/config.php';
 
-// 首先检查session状态
-if (isset($_SESSION['isAdminAuthenticated']) && $_SESSION['isAdminAuthenticated']) {
-    $isAdminAuthenticated = true;
-}
-
-// 处理登录POST请求
+// Handle login POST request with CSRF protection
 if (isset($_POST['admin_password'])) {
-    if ($_POST['admin_password'] === $admin_password_correct) {
+    // Validate CSRF token
+    if (!isset($_POST['csrf_token']) || !validate_csrf_token($_POST['csrf_token'])) {
+        log_security_event('CSRF_TOKEN_INVALID', ['ip' => get_client_ip()]);
+        redirect_with_message('安全验证失败，请重试');
+    }
+
+    // Check login attempts
+    if (!check_login_attempts()) {
+        log_security_event('LOGIN_LOCKOUT', ['ip' => get_client_ip()]);
+        redirect_with_message('登录尝试次数过多，请稍后再试');
+    }
+
+    // Verify password
+    if (verify_admin_password($_POST['admin_password'])) {
         $_SESSION['isAdminAuthenticated'] = true;
-        $isAdminAuthenticated = true;
-        // PRG Pattern: Redirect after successful POST to prevent race conditions and form resubmission.
-        header('Location: share_page.php?login=success');
-        exit;
+        $_SESSION['last_activity'] = time();
+        reset_login_attempts();
+        log_security_event('ADMIN_LOGIN_SUCCESS', ['ip' => get_client_ip()]);
+
+        // PRG Pattern: Redirect after successful POST
+        redirect_with_message('登录成功', 'success');
+    } else {
+        record_failed_login();
+        log_security_event('ADMIN_LOGIN_FAILED', ['ip' => get_client_ip()]);
+
+        $remaining_attempts = $config['max_login_attempts'] - $_SESSION['login_attempts'];
+        redirect_with_message("密码错误，剩余尝试次数: {$remaining_attempts}");
     }
 }
 
-// 调试信息（临时添加，生产环境请删除）
-$debug_info = '';
-if (isset($_GET['debug'])) {
-    $debug_info = "Session ID: " . session_id() . "<br>";
-    $debug_info .= "Session Auth: " . (isset($_SESSION['isAdminAuthenticated']) ? ($_SESSION['isAdminAuthenticated'] ? 'true' : 'false') : 'not set') . "<br>";
-    $debug_info .= "isAdminAuthenticated: " . ($isAdminAuthenticated ? 'true' : 'false') . "<br>";
-    $debug_info .= "HTTPS: " . ($is_https ? 'true' : 'false') . "<br>";
+// Update last activity time
+if ($isAdminAuthenticated) {
+    $_SESSION['last_activity'] = time();
 }
 
 ?>
@@ -163,6 +169,7 @@ if (isset($_GET['debug'])) {
         <div class="section" id="admin-login">
             <h2>管理员上传认证</h2>
             <form action="share_page.php" method="post">
+                <?php csrf_field(); ?>
                 <div class="form-group">
                     <label for="admin_password">管理员密码:</label>
                     <input type="password" id="admin_password" name="admin_password" required>
@@ -180,7 +187,7 @@ if (isset($_GET['debug'])) {
             <h2>上传内容</h2>
             <p style="font-size: 14px; color: #666;">您可以直接粘贴文本或选择文件进行上传。如果两者都提供，将优先上传文件。</p>
             <form action="share_handler.php?action=upload" method="post" enctype="multipart/form-data">
-                <input type="hidden" name="admin_auth_token" value="<?php echo htmlspecialchars(password_hash($admin_password_correct, PASSWORD_DEFAULT)); // Simple token example ?>">
+                <?php csrf_field(); ?>
                 
                 <div class="form-group" id="text_content_group">
                     <label for="text_content">文本内容:</label>
@@ -202,49 +209,44 @@ if (isset($_GET['debug'])) {
             <h2>已上传任务列表</h2>
             <ul>
             <?php
-            $data_file = __DIR__ . '/shares.json';
-            if (file_exists($data_file)) {
-                $json = file_get_contents($data_file);
-                $shares = json_decode($json, true);
-                if (is_array($shares) && count($shares) > 0) {
-                    foreach (array_reverse($shares, true) as $share_id => $share) { // Reverse to show newest first
-                        $desc = '';
-                        if ($share['type'] === 'file') {
-                            $original_filename = $share['filename'] ? $share['filename'] : '未知文件';
-                            $desc = mb_strlen($original_filename, 'UTF-8') > 25 ? mb_substr($original_filename, 0, 25, 'UTF-8').'...' : $original_filename;
-                        } elseif ($share['type'] === 'text') {
-                            $desc = isset($share['text']) ? mb_substr($share['text'], 0, 20, 'UTF-8').'...' : '无内容';
-                        } else {
-                            $desc = '未知类型';
-                        }
-                        
-                        echo '<li><div class="task-list-inline"><strong>任务号:</strong> ' . $share_id . ' &nbsp; <strong>内容:</strong> ' . htmlspecialchars($desc);
-
-                        // --- DYNAMIC BUTTONS ---
-                        if ($share['type'] === 'file') {
-                            // FILE: Show download button
-                            $hasPassword = isset($share['password_hash']) && $share['password_hash'] !== '' && $share['password_hash'] !== null;
-                            echo '<button type="button" class="task-list-btn download-btn"
-                                    data-share-id="' . htmlspecialchars($share_id) . '"
-                                    data-has-password="' . ($hasPassword ? 'true' : 'false') . '">下载</button>';
-                        } else {
-                            // TEXT: Show copy button
-                            $hasPassword = isset($share['password_hash']) && $share['password_hash'] !== '' && $share['password_hash'] !== null;
-                            $copyValue = $hasPassword ? '' : (isset($share['text']) ? $share['text'] : '');
-                            echo '<button type="button" class="copy-btn task-list-btn"
-                                    data-copy="' . htmlspecialchars($copyValue) . '"
-                                    data-share-id="' . htmlspecialchars($share_id) . '"
-                                    data-has-password="' . ($hasPassword ? 'true' : 'false') . '">复制</button>';
-                        }
-
-                        // DELETE button is always present
-                        echo '<form action="share_handler.php?action=delete" method="post" class="task-list-inline-form">
-                            <input type="hidden" name="share_id" value="' . htmlspecialchars($share_id) . '">
-                            <button type="submit" class="task-list-btn" onclick="return confirm(\'确定要删除该任务吗？\');">删除</button>';
-                        echo '</form></div></li>';
+            $shares = load_share_data();
+            if (is_array($shares) && count($shares) > 0) {
+                foreach (array_reverse($shares, true) as $share_id => $share) {
+                    $desc = '';
+                    if ($share['type'] === 'file') {
+                        $original_filename = $share['filename'] ? $share['filename'] : '未知文件';
+                        $desc = mb_strlen($original_filename, 'UTF-8') > 25 ? mb_substr($original_filename, 0, 25, 'UTF-8').'...' : $original_filename;
+                    } elseif ($share['type'] === 'text') {
+                        $desc = isset($share['text']) ? mb_substr($share['text'], 0, 20, 'UTF-8').'...' : '无内容';
+                    } else {
+                        $desc = '未知类型';
                     }
-                } else {
-                    echo "<li>暂无任务</li>";
+
+                    echo '<li><div class="task-list-inline"><strong>任务号:</strong> ' . $share_id . ' &nbsp; <strong>内容:</strong> ' . htmlspecialchars($desc);
+
+                    // --- DYNAMIC BUTTONS ---
+                    if ($share['type'] === 'file') {
+                        // FILE: Show download button
+                        $hasPassword = isset($share['password_hash']) && $share['password_hash'] !== '' && $share['password_hash'] !== null;
+                        echo '<button type="button" class="task-list-btn download-btn"
+                                data-share-id="' . htmlspecialchars($share_id) . '"
+                                data-has-password="' . ($hasPassword ? 'true' : 'false') . '">下载</button>';
+                    } else {
+                        // TEXT: Show copy button
+                        $hasPassword = isset($share['password_hash']) && $share['password_hash'] !== '' && $share['password_hash'] !== null;
+                        $copyValue = $hasPassword ? '' : (isset($share['text']) ? $share['text'] : '');
+                        echo '<button type="button" class="copy-btn task-list-btn"
+                                data-copy="' . htmlspecialchars($copyValue) . '"
+                                data-share-id="' . htmlspecialchars($share_id) . '"
+                                data-has-password="' . ($hasPassword ? 'true' : 'false') . '">复制</button>';
+                    }
+
+                    // DELETE button is always present
+                    echo '<form action="share_handler.php?action=delete" method="post" class="task-list-inline-form">';
+                    csrf_field();
+                    echo '<input type="hidden" name="share_id" value="' . htmlspecialchars($share_id) . '">
+                        <button type="submit" class="task-list-btn" onclick="return confirm(\'确定要删除该任务吗？\');">删除</button>';
+                    echo '</form></div></li>';
                 }
             } else {
                 echo "<li>暂无任务</li>";
@@ -257,6 +259,7 @@ if (isset($_GET['debug'])) {
         <div class="section" id="download-section">
             <h2>通过ID下载</h2>
             <form action="share_handler.php?action=download" method="post">
+                <?php csrf_field(); ?>
                 <div class="form-group">
                     <label for="share_id">分享ID:</label>
                     <input type="text" id="share_id" name="share_id" required>
@@ -284,12 +287,15 @@ if (isset($_GET['debug'])) {
                         if (password === null) return; // 用户取消
 
                         // 验证密码并获取内容
+                        const csrfToken = document.querySelector('input[name="csrf_token"]');
+                        const token = csrfToken ? csrfToken.value : '';
+
                         fetch('share_handler.php?action=get_text', {
                             method: 'POST',
                             headers: {
                                 'Content-Type': 'application/x-www-form-urlencoded',
                             },
-                            body: 'share_id=' + encodeURIComponent(shareId) + '&access_password=' + encodeURIComponent(password)
+                            body: 'csrf_token=' + encodeURIComponent(token) + '&share_id=' + encodeURIComponent(shareId) + '&access_password=' + encodeURIComponent(password)
                         })
                         .then(response => response.json())
                         .then(data => {
@@ -324,6 +330,16 @@ if (isset($_GET['debug'])) {
                         form.method = 'POST';
                         form.action = 'share_handler.php?action=download';
 
+                        // Add CSRF token
+                        const csrfToken = document.querySelector('input[name="csrf_token"]');
+                        if (csrfToken) {
+                            const csrfInput = document.createElement('input');
+                            csrfInput.type = 'hidden';
+                            csrfInput.name = 'csrf_token';
+                            csrfInput.value = csrfToken.value;
+                            form.appendChild(csrfInput);
+                        }
+
                         const shareIdInput = document.createElement('input');
                         shareIdInput.type = 'hidden';
                         shareIdInput.name = 'share_id';
@@ -344,6 +360,16 @@ if (isset($_GET['debug'])) {
                         const form = document.createElement('form');
                         form.method = 'POST';
                         form.action = 'share_handler.php?action=download';
+
+                        // Add CSRF token
+                        const csrfToken = document.querySelector('input[name="csrf_token"]');
+                        if (csrfToken) {
+                            const csrfInput = document.createElement('input');
+                            csrfInput.type = 'hidden';
+                            csrfInput.name = 'csrf_token';
+                            csrfInput.value = csrfToken.value;
+                            form.appendChild(csrfInput);
+                        }
 
                         const shareIdInput = document.createElement('input');
                         shareIdInput.type = 'hidden';

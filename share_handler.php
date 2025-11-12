@@ -1,69 +1,24 @@
 <?php
-// 初始化会话并设置安全参数
-// 检查是否为HTTPS连接
-$is_https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') || $_SERVER['SERVER_PORT'] == 443;
+require_once __DIR__ . '/functions.php';
 
-session_start([
-    'cookie_secure' => $is_https, // 只在HTTPS下启用secure cookie
-    'cookie_httponly' => true,
-    'use_strict_mode' => true
-]);
+// Initialize secure session
+initialize_session();
+$config = include __DIR__ . '/config.php';
 
 // --- Configuration ---
-$upload_dir = __DIR__ . '/uploads/'; // Directory to store uploaded files
-$data_file = __DIR__ . '/shares.json'; // File to store share metadata
-$admin_password_correct = '00000000'; // MUST MATCH the one in share_page.php
+$upload_dir = $config['upload_dir'];
+$data_file = $config['data_file'];
 
-// --- Helper Functions ---
-
-/**
- * Redirects the user back to the share page with a message.
- * @param string $message The message to display.
- * @param string $status 'success' or 'error'.
- */
-function redirect_with_message($message, $status = 'error') {
-    header('Location: share_page.php?message=' . urlencode($message) . '&status=' . $status);
-    exit;
-}
+// --- Request Validation ---
 
 /**
- * Generates a unique share ID.
- * @return string A unique ID.
+ * Validate CSRF token for POST requests
  */
-function generate_share_id() {
-    $share_data = load_share_data();
-    do {
-        $id = strval(random_int(1000, 9999));
-    } while (isset($share_data[$id]));
-    return $id;
-}
-
-/**
- * Loads share data from the JSON file.
- * @return array An associative array of shares.
- */
-function load_share_data() {
-    global $data_file;
-    if (!file_exists($data_file)) {
-        return [];
+function validate_request_csrf() {
+    if (!isset($_POST['csrf_token']) || !validate_csrf_token($_POST['csrf_token'])) {
+        log_security_event('CSRF_TOKEN_INVALID', ['ip' => get_client_ip()]);
+        redirect_with_message('安全验证失败，请重试');
     }
-    $json_content = file_get_contents($data_file);
-    $data = json_decode($json_content, true);
-    return is_array($data) ? $data : [];
-}
-
-/**
- * Saves share data to the JSON file.
- * @param array $data The share data array.
- * @return bool True on success, false on failure.
- */
-function save_share_data($data) {
-    global $data_file;
-    $json_content = json_encode($data, JSON_PRETTY_PRINT);
-    if ($json_content === false) {
-        return false;
-    }
-    return file_put_contents($data_file, $json_content) !== false;
 }
 
 // --- Ensure directories and files exist ---
@@ -84,33 +39,21 @@ if (!is_writable($upload_dir) || !is_writable($data_file)) {
 // --- Request Handling ---
 $action = $_GET['action'] ?? null;
 
-// 调试输出
-error_log('HANDLER DEBUG - Request method: ' . $_SERVER['REQUEST_METHOD']);
-error_log('HANDLER DEBUG - Action: ' . ($action ?? 'null'));
-error_log('HANDLER DEBUG - Session ID: ' . session_id());
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    error_log('HANDLER DEBUG - Processing POST request');
+    // Validate CSRF token for all POST requests
+    validate_request_csrf();
 
     if ($action === 'upload') {
         // --- Upload Logic ---
 
-        // 1. Verify Admin Authentication (Simple Token Check)
-        // A more robust method (like sessions) is recommended for production
-        // $provided_token = $_POST['admin_auth_token'] ?? '';
-        // if (!password_verify($admin_password_correct, $provided_token)) {
-
-        // 调试信息
-        error_log('UPLOAD DEBUG - Session ID: ' . session_id());
-        error_log('UPLOAD DEBUG - Session data: ' . print_r($_SESSION, true));
-        error_log('UPLOAD DEBUG - POST data keys: ' . implode(', ', array_keys($_POST)));
-
-        if (!isset($_SESSION['isAdminAuthenticated']) || !$_SESSION['isAdminAuthenticated']) { // Session-based check
-            error_log('UPLOAD DEBUG - Authentication failed');
-            redirect_with_message('Admin authentication failed or expired.');
+        // 1. Verify Admin Authentication
+        if (!is_admin_authenticated()) {
+            log_security_event('UNAUTHORIZED_UPLOAD_ATTEMPT', ['ip' => get_client_ip()]);
+            redirect_with_message('管理员认证失败或已过期，请重新登录');
         }
 
-        error_log('UPLOAD DEBUG - Authentication passed, proceeding with upload');
+        // Update last activity time
+        $_SESSION['last_activity'] = time();
 
         // 2. Get Upload Data
         $download_password = $_POST['download_password'] ?? null;
@@ -140,7 +83,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             'timestamp' => time(),
             'filename' => null, // Original filename
             'filepath' => null, // Path on server for files
-            'text' => null
+            'text' => null,
+            'client_ip' => get_client_ip() // Log upload IP
         ];
 
         // 3. Process Text or File
@@ -150,64 +94,67 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             $new_share['text'] = $text_content;
         } elseif ($upload_type === 'file') {
-            if ($file_info === null || $file_info['error'] !== UPLOAD_ERR_OK) {
-                redirect_with_message('File upload error: ' . ($file_info['error'] ?? 'Unknown error'));
-            }
-            if ($file_info['size'] === 0) {
-                 redirect_with_message('Uploaded file is empty.');
-            }
-            // 文件大小验证（移除了文件类型限制，允许所有文件类型）
-            $max_size = 100 * 1024 * 1024; // 100MB
-
-            // 注意：已移除文件类型和扩展名限制，允许上传所有类型的文件
-
-            if ($file_info['size'] > $max_size) {
-                redirect_with_message('文件大小超过 100MB 限制。');
+            // Enhanced file validation
+            $validation_result = validate_file_upload($file_info);
+            if (!$validation_result['valid']) {
+                log_security_event('FILE_UPLOAD_FAILED', [
+                    'ip' => get_client_ip(),
+                    'error' => $validation_result['error'],
+                    'filename' => $file_info['name']
+                ]);
+                redirect_with_message('文件上传失败: ' . $validation_result['error']);
             }
 
             $original_filename = basename($file_info['name']);
-
-            // 安全处理：对于可执行文件，添加.txt后缀防止执行
-            $file_extension = strtolower(pathinfo($original_filename, PATHINFO_EXTENSION));
-            $dangerous_extensions = ['php', 'php3', 'php4', 'php5', 'phtml', 'asp', 'aspx', 'jsp', 'js', 'vbs', 'pl', 'py', 'rb', 'sh', 'bat', 'cmd', 'exe', 'com', 'scr'];
-
-            if (in_array($file_extension, $dangerous_extensions)) {
-                $safe_filename = $share_id . '_' . preg_replace('/[^A-Za-z0-9_\-\.]/', '_', $original_filename) . '.txt';
-            } else {
-                $safe_filename = $share_id . '_' . preg_replace('/[^A-Za-z0-9_\-\.]/', '_', $original_filename);
-            }
-
+            $safe_filename = generate_secure_filename($original_filename, $share_id);
             $destination = $upload_dir . $safe_filename;
 
-            error_log('UPLOAD DEBUG - Attempting to move file from ' . $file_info['tmp_name'] . ' to ' . $destination);
-
             if (move_uploaded_file($file_info['tmp_name'], $destination)) {
-                error_log('UPLOAD DEBUG - File moved successfully');
                 $new_share['filename'] = $original_filename;
                 $new_share['filepath'] = $destination;
+                $new_share['file_size'] = $file_info['size'];
+                $new_share['mime_type'] = mime_content_type($destination);
+
+                log_security_event('FILE_UPLOADED', [
+                    'share_id' => $share_id,
+                    'ip' => get_client_ip(),
+                    'filename' => $original_filename,
+                    'size' => $file_info['size']
+                ]);
             } else {
-                error_log('UPLOAD DEBUG - Failed to move uploaded file');
-                redirect_with_message('Failed to move uploaded file.');
+                log_security_event('FILE_MOVE_FAILED', [
+                    'ip' => get_client_ip(),
+                    'temp_file' => $file_info['tmp_name'],
+                    'destination' => $destination
+                ]);
+                redirect_with_message('文件移动失败，请重试');
             }
         } else {
             redirect_with_message('Invalid upload type.');
         }
 
         // 4. Save Share Data
-        error_log('UPLOAD DEBUG - Saving share data for ID: ' . $share_id);
         $share_data[$share_id] = $new_share;
 
-        error_log('UPLOAD DEBUG - Attempting to save data to file');
         if (save_share_data($share_data)) {
-            error_log('UPLOAD DEBUG - Data saved successfully, redirecting');
-            redirect_with_message('Content uploaded successfully! Share ID: ' . $share_id, 'success');
+            log_security_event('SHARE_CREATED', [
+                'share_id' => $share_id,
+                'type' => $upload_type,
+                'ip' => get_client_ip()
+            ]);
+            redirect_with_message('内容上传成功！分享 ID: ' . $share_id, 'success');
         } else {
-            error_log('UPLOAD DEBUG - Failed to save data');
+            log_security_event('SHARE_SAVE_FAILED', [
+                'share_id' => $share_id,
+                'type' => $upload_type,
+                'ip' => get_client_ip()
+            ]);
+
             // Clean up uploaded file if saving data failed
             if ($upload_type === 'file' && isset($destination) && file_exists($destination)) {
                 unlink($destination);
             }
-            redirect_with_message('Failed to save share data.');
+            redirect_with_message('保存分享数据失败，请重试');
         }
 
     } elseif ($action === 'download') {
@@ -245,6 +192,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         // Password correct or no password, provide content
         if ($share_info['type'] === 'text') {
+            // Log text access
+            log_security_event('TEXT_DOWNLOADED', [
+                'share_id' => $share_id,
+                'ip' => get_client_ip(),
+                'has_password' => $is_password_protected
+            ]);
+
             // 将文本内容通过重定向参数返回到 share_page.php
             $text = urlencode($share_info['text']);
             header('Location: share_page.php?text_content=' . $text . '&status=success');
@@ -254,6 +208,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $filename = $share_info['filename'] ?? 'downloaded_file'; // Use original or default
 
             if (file_exists($filepath) && is_readable($filepath)) {
+                // Log file download
+                log_security_event('FILE_DOWNLOADED', [
+                    'share_id' => $share_id,
+                    'ip' => get_client_ip(),
+                    'filename' => $filename,
+                    'has_password' => $is_password_protected
+                ]);
+
                 header('Content-Description: File Transfer');
                 header('Content-Type: application/octet-stream'); // Generic type
                 header('Content-Disposition: attachment; filename="' . $filename . '"');
@@ -265,29 +227,56 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 readfile($filepath);
                 exit;
             } else {
-                redirect_with_message('Error: File not found or not readable on server.');
+                log_security_event('FILE_NOT_FOUND', [
+                    'share_id' => $share_id,
+                    'ip' => get_client_ip(),
+                    'filepath' => $filepath
+                ]);
+                redirect_with_message('错误：文件不存在或无法读取');
             }
         } else {
-            redirect_with_message('Error: Unknown share type.');
+            log_security_event('UNKNOWN_SHARE_TYPE', [
+                'share_id' => $share_id,
+                'ip' => get_client_ip(),
+                'type' => $share_info['type'] ?? 'unknown'
+            ]);
+            redirect_with_message('错误：未知的分享类型');
         }
 
     } else if ($action === 'delete') {
         // --- Delete Logic ---
+
+        // Check admin authentication
+        if (!is_admin_authenticated()) {
+            log_security_event('UNAUTHORIZED_DELETE_ATTEMPT', ['ip' => get_client_ip()]);
+            redirect_with_message('管理员认证失败或已过期，请重新登录');
+        }
+
         $share_id = $_POST['share_id'] ?? null;
         if (empty($share_id)) {
             redirect_with_message('缺少任务ID，无法删除。');
         }
+
         $share_data = load_share_data();
         if (!isset($share_data[$share_id])) {
             redirect_with_message('任务不存在或已被删除。');
         }
-        // 如果是文件类型，尝试删除文件
+
+        // Log deletion attempt
+        log_security_event('SHARE_DELETED', [
+            'share_id' => $share_id,
+            'type' => $share_data[$share_id]['type'],
+            'ip' => get_client_ip()
+        ]);
+
+        // If it's a file type, try to delete the file
         if (isset($share_data[$share_id]['type']) && $share_data[$share_id]['type'] === 'file') {
             $filepath = $share_data[$share_id]['filepath'] ?? null;
             if ($filepath && file_exists($filepath)) {
                 @unlink($filepath);
             }
         }
+
         unset($share_data[$share_id]);
         if (save_share_data($share_data)) {
             redirect_with_message('任务已成功删除！', 'success');
@@ -296,6 +285,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     } elseif ($action === 'get_text') {
         // --- Get Text Content Logic ---
+
         $share_id = $_POST['share_id'] ?? null;
         $access_password = $_POST['access_password'] ?? null;
 
@@ -325,11 +315,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $hasPassword = isset($share['password_hash']) && $share['password_hash'] !== '' && $share['password_hash'] !== null;
         if ($hasPassword) {
             if (empty($access_password) || !password_verify($access_password, $share['password_hash'])) {
+                log_security_event('TEXT_ACCESS_DENIED', [
+                    'share_id' => $share_id,
+                    'ip' => get_client_ip()
+                ]);
                 header('Content-Type: application/json');
                 echo json_encode(['success' => false, 'message' => '密码错误']);
                 exit;
             }
         }
+
+        // Log successful access
+        log_security_event('TEXT_ACCESSED', [
+            'share_id' => $share_id,
+            'ip' => get_client_ip(),
+            'has_password' => $hasPassword
+        ]);
 
         // Return the text content
         header('Content-Type: application/json');
